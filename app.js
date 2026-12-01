@@ -548,13 +548,17 @@ async function libraryModal() {
   }
   $('#libF', m.el).onsubmit = async e => {
     e.preventDefault(); const lines = e.target.urls.value.split(/\s+/).map(x => x.trim()).filter(Boolean);
-    const ok = lines.map(u => ({ u, p: parseTrack(u) })).filter(x => x.p.kind === 'youtube'), bad = lines.length - ok.length;
-    if (!ok.length) { $('#libMsg', m.el).innerHTML = '<div class="err">No YouTube links found.</div>'; return; }
+    const yt = lines.map(u => ({ u, p: parseTrack(u) })).filter(x => x.p.kind === 'youtube'), bad = lines.length - yt.length;
+    const have = new Set((await q(sb.from('daily_videos').select('yt_id'))).map(v => v.yt_id)), seen = new Set();
+    let dupes = 0;
+    const ok = yt.filter(x => { if (have.has(x.p.id) || seen.has(x.p.id)) { dupes++; return false; } seen.add(x.p.id); return true; });
+    const note = [dupes ? `skipped ${dupes} already in the library` : '', bad ? `skipped ${bad} non-YouTube line${bad > 1 ? 's' : ''}` : ''].filter(Boolean).join(' · ');
+    if (!ok.length) { $('#libMsg', m.el).innerHTML = `<div class="err">${yt.length ? 'Nothing new to add' + (note ? ' — ' + esc(note) : '') : 'No YouTube links found.'}</div>`; return; }
     $('#libMsg', m.el).textContent = `Adding ${ok.length}…`;
     const metas = await Promise.all(ok.map(x => ytMeta(x.u)));
-    try { await q(sb.from('daily_videos').insert(ok.map((x, i) => ({ url: x.u, yt_id: x.p.id, title: metas[i].title, channel: metas[i].channel })))); }
+    try { await q(sb.from('daily_videos').upsert(ok.map((x, i) => ({ url: x.u, yt_id: x.p.id, title: metas[i].title, channel: metas[i].channel })), { onConflict: 'yt_id', ignoreDuplicates: true })); }
     catch (err) { $('#libMsg', m.el).innerHTML = `<div class="err">${esc(errMsg(err))}</div>`; return; }
-    e.target.reset(); $('#libMsg', m.el).textContent = `Added ${ok.length}${bad ? ` · skipped ${bad} non-YouTube line${bad > 1 ? 's' : ''}` : ''}`; draw();
+    e.target.reset(); $('#libMsg', m.el).textContent = `Added ${ok.length}${note ? ' · ' + note : ''}`; draw();
   };
   draw();
 }
