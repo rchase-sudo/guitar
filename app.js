@@ -222,38 +222,53 @@ const loadSP = () => spP || (spP = new Promise(res => {
   window.onSpotifyIframeApiReady = api => res(api);
   const s = document.createElement('script'); s.src = 'https://open.spotify.com/embed/iframe-api/v1'; s.async = true; document.head.appendChild(s);
 }));
-const Player = {
-  kind: null, playing: false, yt: null, sp: null, trackId: null, onChange: () => {},
-  async load(track, el) {
-    this.destroy(); this.trackId = track ? track.id : null;
-    if (!track) { el.innerHTML = '<div class="empty">Pick a track to play along with.<br>Playing along earns double XP.</div>'; this.kind = null; return; }
-    const p = parseTrack(track.url); this.kind = p.kind;
-    if (p.kind === 'youtube') {
-      el.innerHTML = '<div class="yt"><div id="ytp"></div></div>';
-      await loadYT(); if (this.trackId !== track.id) return;
-      this.yt = new YT.Player('ytp', { videoId: p.id, width: '100%', height: '100%',
-        playerVars: { playsinline: 1, rel: 0, modestbranding: 1, start: p.start || 0 },
-        events: { onStateChange: e => { this.playing = e.data === 1; this.onChange(); } } });
-    } else if (p.kind === 'spotify') {
-      el.innerHTML = '<div id="spp" style="width:100%"></div>';
-      const api = await loadSP(); if (this.trackId !== track.id) return;
-      api.createController($('#spp'), { uri: p.uri, width: '100%', height: p.type === 'track' ? 152 : 352 }, c => {
-        this.sp = c;
-        c.addListener('playback_update', e => { this.playing = !e.data.isPaused && !e.data.isBuffering; this.onChange(); });
-      });
-    } else {
-      el.innerHTML = `<div class="empty">This track plays outside the app.<br>
-        ${/^https:\/\//.test(track.url) ? `<a href="${esc(track.url)}" target="_blank" rel="noopener">Open track</a>` : esc(track.url)}<br><br>
-        <button class="btn sm" id="manualTrack">Track playing: off</button></div>`;
-      $('#manualTrack', el).onclick = e => { this.playing = !this.playing; e.target.textContent = 'Track playing: ' + (this.playing ? 'on' : 'off'); this.onChange(); };
-    }
-  },
-  destroy() {
-    try { this.yt && this.yt.destroy(); } catch {} try { this.sp && this.sp.destroy(); } catch {}
-    this.yt = this.sp = null; this.playing = false;
-  },
-  setRate(r) { try { this.yt && this.yt.setPlaybackRate(r); } catch {} },
-};
+function makePlayer(pfx) {
+  return {
+    kind: null, playing: false, yt: null, sp: null, trackId: null, start: 0, ready: null, onChange: () => {}, onEnded: () => {},
+    async load(track, el, emptyMsg = 'Pick a track to play along with.<br>Playing along earns double XP.') {
+      this.destroy(); this.trackId = track ? track.id : null;
+      if (!track) { el.innerHTML = `<div class="empty">${emptyMsg}</div>`; this.kind = null; return; }
+      const p = parseTrack(track.url); this.kind = p.kind; this.start = p.start || 0;
+      let ok; this.ready = new Promise(r => ok = r);
+      if (p.kind === 'youtube') {
+        el.innerHTML = `<div class="yt"><div id="${pfx}yt"></div></div>`;
+        await loadYT(); if (this.trackId !== track.id) return;
+        this.yt = new YT.Player(pfx + 'yt', { videoId: p.id, width: '100%', height: '100%',
+          playerVars: { playsinline: 1, rel: 0, modestbranding: 1, start: p.start || 0 },
+          events: { onReady: () => ok(), onStateChange: e => { this.playing = e.data === 1; this.onChange(); if (e.data === 0) this.onEnded(); } } });
+      } else if (p.kind === 'spotify') {
+        el.innerHTML = `<div id="${pfx}sp" style="width:100%"></div>`;
+        const api = await loadSP(); if (this.trackId !== track.id) return;
+        api.createController($('#' + pfx + 'sp'), { uri: p.uri, width: '100%', height: p.type === 'track' ? 152 : 352 }, c => {
+          this.sp = c; c.addListener('ready', () => ok());
+          c.addListener('playback_update', e => { this.playing = !e.data.isPaused && !e.data.isBuffering; this.onChange(); });
+        });
+      } else {
+        ok();
+        el.innerHTML = `<div class="empty">This track plays outside the app.<br>
+          ${/^https:\/\//.test(track.url) ? `<a href="${esc(track.url)}" target="_blank" rel="noopener">Open track</a>` : esc(track.url)}<br><br>
+          <button class="btn sm" id="${pfx}manual">Track playing: off</button></div>`;
+        $('#' + pfx + 'manual', el).onclick = e => { this.playing = !this.playing; e.target.textContent = 'Track playing: ' + (this.playing ? 'on' : 'off'); this.onChange(); };
+      }
+    },
+    /* start the track from the top; returns false if it can't be controlled from here */
+    async playFromStart() {
+      try {
+        await Promise.race([this.ready, new Promise(r => setTimeout(r, 4000))]);
+        if (this.yt) { this.yt.seekTo(this.start, true); this.yt.playVideo(); return true; }
+        if (this.sp) { this.sp.seek(0); this.sp.resume(); return true; }
+      } catch {}
+      return false;
+    },
+    pause() { try { this.yt && this.yt.pauseVideo(); } catch {} try { this.sp && this.sp.pause(); } catch {} },
+    destroy() {
+      try { this.yt && this.yt.destroy(); } catch {} try { this.sp && this.sp.destroy(); } catch {}
+      this.yt = this.sp = null; this.playing = false;
+    },
+    setRate(r) { try { this.yt && this.yt.setPlaybackRate(r); } catch {} },
+  };
+}
+const Player = makePlayer('main');
 
 /* ---------------- session tracker ---------------- */
 const Sess = {
@@ -371,7 +386,7 @@ async function signedUrls(mats) {
 }
 async function loadStudentData(id) {
   const shared = `student_id.is.null,student_id.eq.${id}`;
-  const [tracks, mats, asg, sess, notes, rewards, logins] = await Promise.all([
+  const [tracks, mats, asg, sess, notes, rewards, logins, subs] = await Promise.all([
     q(sb.from('tracks').select('*').eq('archived', false).or(shared).order('created_at', { ascending: false })),
     q(sb.from('materials').select('*').or(shared).order('created_at', { ascending: false })),
     q(sb.from('assignments').select('*').eq('student_id', id).order('created_at', { ascending: false })),
@@ -379,9 +394,10 @@ async function loadStudentData(id) {
     q(sb.from('notes').select('*').eq('student_id', id).order('created_at').limit(500)),
     q(sb.from('rewards').select('*').or(shared).order('created_at')),
     q(sb.from('logins').select('*').eq('user_id', id).order('at', { ascending: false }).limit(1000)),
+    q(sb.from('submissions').select('*').eq('student_id', id).order('created_at', { ascending: false })),
   ]);
   await signedUrls(mats);
-  return { tracks, mats, asg, sess, notes, rewards, logins };
+  return { tracks, mats, asg, sess, notes, rewards, logins, subs };
 }
 
 /* ---------------- material viewer ---------------- */
@@ -633,6 +649,9 @@ async function studentClicks(e) {
     else { $('#selTrack').value = id; loadTrack(id); }
     studentTabs(); studentChrome(); window.scrollTo({ top: 0, behavior: 'smooth' });
   }
+  if (a === 'record') openRecorder(S.d.asg.find(x => x.id === id));
+  if (a === 'watch') watchSub(S.d.subs.find(x => x.id === id));
+  if (a === 'delsub') delSub(S.d.subs.find(x => x.id === id), studentRefresh);
   if (a === 'markdone') {
     const as = S.d.asg.find(x => x.id === id);
     const m = modal(`<h2>Hand in: ${esc(as.title)}</h2><label class="f">Note for your teacher (optional)<textarea id="hwNote" placeholder="How did it go? What's still hard?"></textarea></label>
@@ -670,27 +689,44 @@ function studentTabs() {
   if (S.tab === 'messages') { $('#t-messages').innerHTML = msgPanel(d.notes, S.me.id); lsSet('ag_read_' + S.me.id, Date.now()); scrollThread(); }
 }
 const providerChip = t => { const k = parseTrack(t.url).kind; return `<span class="chip ${k === 'youtube' ? 'red' : k === 'spotify' ? 'mint' : ''}">${k === 'other' ? 'link' : k}</span>`; };
+const asgMinutes = (d, id) => Math.floor(d.sess.filter(s => s.assignment_id === id).reduce((a, s) => a + (s.mic_ok ? s.active_s : Math.floor(s.total_s / 2)), 0) / 60);
+function asgState(d, a) {
+  const mins = asgMinutes(d, a.id), subs = (d.subs || []).filter(x => x.assignment_id === a.id);
+  const timeOk = mins >= (a.target_minutes || 0), recOk = !a.requires_recording || subs.length > 0;
+  return { mins, subs, timeOk, recOk, ready: timeOk && recOk };
+}
+const tick = ok => `<span style="display:inline-flex;width:18px;height:18px;border-radius:50%;align-items:center;justify-content:center;font-size:11px;font-weight:800;flex-shrink:0;${ok ? 'background:var(--mint);color:var(--bg)' : 'border:1.5px solid var(--faint)'}">${ok ? '✓' : ''}</span>`;
 function hwList(d, teacher) {
   if (!d.asg.length) return `<div class="empty-state">${teacher ? 'No homework assigned yet.' : 'No homework right now. Free practice!'}</div>`;
-  const minsFor = id => d.sess.filter(s => s.assignment_id === id).reduce((a, s) => a + credited(s), 0);
   const order = [...d.asg].sort((a, b) => (a.status === 'assigned' ? 0 : 1) - (b.status === 'assigned' ? 0 : 1) || String(a.due_date || '9').localeCompare(String(b.due_date || '9')));
   return `<div class="list">${order.map(a => {
     const over = a.status === 'assigned' && a.due_date && keyDate(a.due_date) < startOfDay(new Date());
-    const tr = d.tracks.find(t => t.id === a.track_id), mt = d.mats.find(m => m.id === a.material_id), got = minsFor(a.id);
-    return `<div class="item ${a.status !== 'assigned' ? 'done' : ''} ${over ? 'over' : ''}" style="align-items:flex-start">
-      <div class="stackv" style="gap:6px;flex:1 1 320px">
+    const tr = d.tracks.find(t => t.id === a.track_id), mt = d.mats.find(m => m.id === a.material_id), k = asgState(d, a);
+    const open = a.status === 'assigned';
+    return `<div class="item ${a.status === 'reviewed' ? 'done' : ''} ${over ? 'over' : ''}" style="align-items:flex-start">
+      <div class="stackv" style="gap:8px;flex:1 1 320px">
         <div class="row"><span class="t">${esc(a.title)}</span>
-          <span class="chip ${a.status === 'assigned' ? (over ? 'red' : 'amber') : a.status === 'done' ? 'mint' : 'violet'}">${a.status === 'assigned' ? (over ? 'overdue' : 'to do') : a.status === 'done' ? 'handed in' : 'reviewed'}</span>
+          <span class="chip ${open ? (over ? 'red' : 'amber') : a.status === 'done' ? 'mint' : 'violet'}">${open ? (over ? 'overdue' : 'to do') : a.status === 'done' ? (teacher ? 'needs review' : 'handed in') : 'approved'}</span>
           ${a.due_date ? `<span class="chip">due ${esc(fmtDate(keyDate(a.due_date)))}</span>` : ''}</div>
         ${a.details ? `<div class="m" style="white-space:pre-wrap">${esc(a.details)}</div>` : ''}
-        ${a.target_minutes ? `<div style="max-width:360px"><div class="xprow" style="font-size:12px"><span>Practice logged</span><span>${fmtMin(got)} / ${a.target_minutes}m</span></div><div class="meter"><span style="width:${Math.min(100, pct(got / 60, a.target_minutes))}%"></span></div></div>` : (got ? `<div class="m">${fmtMin(got)} practiced on this</div>` : '')}
-        <div class="row">${tr ? `<span class="chip violet">track: ${esc(tr.title)}</span>` : ''}${mt ? `<button class="btn sm" data-act="openmat" data-id="${mt.id}">Open ${esc(mt.title)}</button>` : ''}</div>
+        <div class="row">${tr ? `<span class="chip violet">song: ${esc(tr.title)}</span>` : ''}${mt ? `<button class="btn sm" data-act="openmat" data-id="${mt.id}">Open ${esc(mt.title)}</button>` : ''}</div>
+        <div class="stackv" style="gap:8px;max-width:420px;border:1px solid var(--line);border-radius:6px;padding:10px 12px">
+          <div class="mono faint" style="font-size:10.5px;letter-spacing:.1em;text-transform:uppercase">To complete</div>
+          ${a.target_minutes ? `<div class="row" style="gap:8px;flex-wrap:nowrap">${tick(k.timeOk)}<div style="flex:1"><div class="xprow" style="font-size:12.5px;margin-bottom:4px"><span>Practice time</span><span>${k.mins} / ${a.target_minutes} min</span></div><div class="meter"><span style="width:${Math.min(100, pct(k.mins, a.target_minutes))}%"></span></div></div></div>` : ''}
+          ${a.requires_recording ? `<div class="row" style="gap:8px;flex-wrap:nowrap">${tick(k.recOk)}<span style="font-size:12.5px">Video submission${tr ? ' with the song' : ''} — ${k.subs.length ? `${k.subs.length} take${k.subs.length > 1 ? 's' : ''} submitted` : 'not yet'}</span></div>` : ''}
+          ${!a.target_minutes && !a.requires_recording ? '<div class="m">Just hand it in when you are done.</div>' : ''}
+          ${k.subs.length ? `<div class="list" style="gap:6px">${k.subs.map((x, i) => `<div class="row between" style="font-size:12.5px;gap:6px"><span>Take ${k.subs.length - i} · ${esc(fmtDT(x.created_at))}${x.duration_s ? ' · ' + fmtClock(x.duration_s).replace(/^0:/, '') : ''}${x.with_track ? ' · with song' : ''}</span>
+            <span class="row" style="gap:6px"><button class="btn sm" data-act="watch" data-id="${x.id}">Watch</button>${(teacher || open) ? `<button class="btn sm danger" data-act="delsub" data-id="${x.id}">Delete</button>` : ''}</span></div>`).join('')}</div>` : ''}
+        </div>
         ${a.student_note ? `<div class="m"><b>${teacher ? 'Student' : 'You'}:</b> ${esc(a.student_note)}</div>` : ''}
         ${a.teacher_feedback ? `<div class="shout" style="font-size:13.5px"><b>Feedback:</b> ${esc(a.teacher_feedback)}</div>` : ''}
-        ${teacher && a.status !== 'assigned' ? `<div class="row"><input id="fb-${a.id}" placeholder="Feedback for the student" value="${esc(a.teacher_feedback || '')}" style="flex:1 1 220px"><button class="btn sm primary" data-act="review" data-id="${a.id}">Save feedback</button></div>` : ''}
+        ${teacher && a.status === 'done' ? `<div class="row"><input id="fb-${a.id}" placeholder="Feedback for the student" value="${esc(a.teacher_feedback || '')}" style="flex:1 1 220px">
+          <button class="btn sm primary" data-act="review" data-id="${a.id}">Approve</button><button class="btn sm" data-act="redo" data-id="${a.id}">Request redo</button></div>` : ''}
       </div>
-      <div class="row">${teacher ? `${a.status !== 'assigned' ? `<button class="btn sm" data-act="reopen" data-id="${a.id}">Reopen</button>` : ''}<button class="btn sm danger" data-act="delasg" data-id="${a.id}">Delete</button>`
-        : a.status === 'assigned' ? `<button class="btn sm" data-act="dohw" data-id="${a.id}">Practice this</button><button class="btn sm primary" data-act="markdone" data-id="${a.id}">Mark done</button>` : ''}</div>
+      <div class="row">${teacher ? `${a.status === 'reviewed' ? `<button class="btn sm" data-act="reopen" data-id="${a.id}">Reopen</button>` : ''}<button class="btn sm danger" data-act="delasg" data-id="${a.id}">Delete</button>`
+        : open ? `<button class="btn sm" data-act="dohw" data-id="${a.id}">Practice this</button>
+          ${a.requires_recording ? `<button class="btn sm violet" data-act="record" data-id="${a.id}">${k.subs.length ? 'Record again' : 'Record video'}</button>` : ''}
+          <button class="btn sm primary" data-act="markdone" data-id="${a.id}" ${k.ready ? '' : 'disabled title="Finish the practice time and video first"'}>Hand in</button>` : ''}</div>
     </div>`; }).join('')}</div>`;
 }
 function rewardRow(r, st, teacher) {
@@ -712,15 +748,159 @@ async function sendMsg(studentId, ta, after) {
   catch (e) { toast(errMsg(e)); }
 }
 
+
+/* ---------------- video submissions ---------------- */
+const REC_MAX_S = 6 * 60;
+async function watchSub(x) {
+  if (!x) return;
+  const { data, error } = await sb.storage.from('submissions').createSignedUrl(x.storage_path, 3600 * 3);
+  if (error || !data) return toast('Could not load video');
+  const a = (S.d.asg || []).find(y => y.id === x.assignment_id);
+  modal(`<div class="row between" style="margin-bottom:12px"><h2 style="margin:0">${esc(a ? a.title : 'Submission')}</h2>
+    <div class="row"><a class="btn sm" href="${esc(data.signedUrl)}" target="_blank" rel="noopener">Open in new tab</a><button class="btn sm" data-close>Close</button></div></div>
+    <div class="note" style="margin-bottom:10px">${esc(fmtDT(x.created_at))}${x.duration_s ? ' · ' + fmtClock(x.duration_s) : ''}${x.with_track ? ' · recorded with the song' : ''}</div>
+    <div class="viewer"><video controls playsinline src="${esc(data.signedUrl)}" style="max-height:72vh"></video></div>`, { wide: true });
+}
+async function delSub(x, after) {
+  if (!x || !(await confirmBox('Delete this video?'))) return;
+  try { await sb.storage.from('submissions').remove([x.storage_path]); await q(sb.from('submissions').delete().eq('id', x.id)); toast('Deleted'); after(); }
+  catch (e) { toast(errMsg(e)); }
+}
+function pickRecMime() {
+  const c = ['video/mp4;codecs=avc1,mp4a', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'];
+  return c.find(t => window.MediaRecorder && MediaRecorder.isTypeSupported(t)) || '';
+}
+function beep(ctx, hi) {
+  const o = ctx.createOscillator(), g = ctx.createGain(), t = ctx.currentTime;
+  o.frequency.value = hi ? 1320 : 880; o.connect(g); g.connect(ctx.destination);
+  g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.5, t + 0.005); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.12);
+  o.start(t); o.stop(t + 0.13);
+}
+async function openRecorder(asg) {
+  if (!asg) return;
+  if (!navigator.mediaDevices || !window.MediaRecorder) return toast('This browser can’t record video. Try Chrome or Safari.');
+  const tr = asg.track_id ? S.d.tracks.find(t => t.id === asg.track_id) : null;
+  Player.pause();
+  const RP = makePlayer('rec');
+  let stream = null, recorder = null, chunks = [], blob = null, mime = '', t0 = 0, iv = 0, cdTimer = 0, actx = null, an = null, raf = 0, state = 'idle', withTrack = false, dur = 0;
+  const m = modal(`<div class="row between" style="margin-bottom:6px"><h2 style="margin:0">Record: ${esc(asg.title)}</h2><button class="btn sm" data-close>Close</button></div>
+    <div class="note" style="margin-bottom:14px">${tr ? `5-second count-in, then <b>${esc(tr.title)}</b> starts and you play along. Play the song through speakers so it's in the video — headphones record just your guitar.` : 'Set up your camera, hit record, and play the exercise.'} Max ${REC_MAX_S / 60} minutes.</div>
+    <div class="recgrid">
+      <div class="stackv">
+        <div class="recview"><video id="recLive" autoplay playsinline muted></video><video id="recPlay" controls playsinline hidden></video>
+          <div class="cd" id="recCd" hidden></div><div class="recdot" id="recDot" hidden><span class="dot live"></span> REC <span id="recT">0:00</span></div></div>
+        <div class="vu" id="recVu">${'<i></i>'.repeat(24)}</div>
+        <div class="row" id="recBtns"><button class="btn primary big" id="recGo" style="flex:1">Start recording</button></div>
+        <div id="recMsg" class="note"></div>
+      </div>
+      <div class="stackv">
+        <div class="grid g2" style="gap:10px"><label class="f">Camera<select id="recCam"><option value="">Default camera</option></select></label>
+          <label class="f">Audio input<select id="recMic"><option value="">Default microphone</option></select></label></div>
+        ${tr ? `<div class="eyebrow" style="margin:6px 0 0">Song</div><div class="player" id="recPlayer"></div>` : ''}
+      </div>
+    </div>`, { wide: true, onClose: cleanup });
+  const el = id => $('#' + id, m.el);
+  function cleanup() {
+    clearInterval(iv); clearInterval(cdTimer); cancelAnimationFrame(raf);
+    try { recorder && recorder.state !== 'inactive' && recorder.stop(); } catch {}
+    try { stream && stream.getTracks().forEach(t => t.stop()); } catch {}
+    try { actx && actx.close(); } catch {}
+    RP.destroy();
+  }
+  if (tr) { RP.load(tr, el('recPlayer'), ''); RP.onEnded = () => { if (state === 'rec') setTimeout(() => state === 'rec' && stop(), 1500); }; }
+  async function openStream() {
+    try { stream && stream.getTracks().forEach(t => t.stop()); } catch {}
+    const cam = el('recCam').value, mic = el('recMic').value;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: { ...(cam ? { deviceId: { exact: cam } } : { facingMode: 'user' }), width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } },
+        audio: { ...(mic ? { deviceId: { exact: mic } } : {}), echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+    } catch (e) { el('recMsg').innerHTML = `<div class="err">Camera or mic blocked — allow access in your browser settings. (${esc(errMsg(e))})</div>`; el('recGo').disabled = true; return; }
+    el('recLive').srcObject = stream; el('recGo').disabled = false; el('recMsg').textContent = '';
+    try { actx && actx.close(); } catch {}
+    actx = new (window.AudioContext || window.webkitAudioContext)(); try { await actx.resume(); } catch {}
+    an = actx.createAnalyser(); an.fftSize = 1024; actx.createMediaStreamSource(stream).connect(an);
+    const buf = new Float32Array(an.fftSize), bars = $$('#recVu i', m.el);
+    cancelAnimationFrame(raf);
+    const f = () => { an.getFloatTimeDomainData(buf); let s = 0; for (const v of buf) s += v * v;
+      const db = 20 * Math.log10(Math.sqrt(s / buf.length) + 1e-9), n = Math.max(0, Math.min(24, Math.round((db + 60) / 60 * 24)));
+      bars.forEach((b, i) => b.className = i < n ? (i > 20 ? 'on hi' : 'on') : ''); raf = requestAnimationFrame(f); };
+    f();
+    const devs = await navigator.mediaDevices.enumerateDevices();
+    const fill = (sel, kind, label) => { const v = sel.value; sel.innerHTML = `<option value="">Default ${label}</option>` + devs.filter(d => d.kind === kind && d.deviceId !== 'default')
+      .map(d => `<option value="${esc(d.deviceId)}">${esc(d.label || label)}</option>`).join(''); sel.value = v; };
+    fill(el('recCam'), 'videoinput', 'camera'); fill(el('recMic'), 'audioinput', 'microphone');
+  }
+  el('recCam').onchange = openStream; el('recMic').onchange = openStream;
+  await openStream();
+  if (Mic.deviceId && !el('recMic').value && [...el('recMic').options].some(o => o.value === Mic.deviceId)) { el('recMic').value = Mic.deviceId; await openStream(); }
+
+  function start() {
+    if (!stream) return;
+    mime = pickRecMime(); chunks = []; blob = null; withTrack = false;
+    recorder = new MediaRecorder(stream, { ...(mime ? { mimeType: mime } : {}), videoBitsPerSecond: 900000, audioBitsPerSecond: 128000 });
+    recorder.ondataavailable = e => e.data && e.data.size && chunks.push(e.data);
+    recorder.onstop = review;
+    recorder.start(1000); t0 = performance.now(); state = 'count';
+    el('recDot').hidden = false; el('recLive').hidden = false; el('recPlay').hidden = true;
+    el('recBtns').innerHTML = '<button class="btn violet big" id="recStop" style="flex:1">Stop</button>'; el('recStop').onclick = stop;
+    iv = setInterval(() => { const s = Math.floor((performance.now() - t0) / 1000); el('recT').textContent = fmtClock(s).replace(/^0:/, ''); if (s >= REC_MAX_S) stop(); }, 250);
+    if (!tr) { state = 'rec'; return; }
+    let n = 5; const cd = el('recCd'); cd.hidden = false; cd.textContent = n; beep(actx, true);
+    cdTimer = setInterval(async () => {
+      n--;
+      if (n > 0) { cd.textContent = n; beep(actx, false); return; }
+      clearInterval(cdTimer); cd.textContent = 'PLAY'; setTimeout(() => cd.hidden = true, 700); state = 'rec';
+      const ok = await RP.playFromStart();
+      setTimeout(() => { if (state !== 'rec') return; if (RP.playing) withTrack = true;
+        else el('recMsg').innerHTML = `<div class="warn">${ok ? 'The song didn’t start on its own — press play on it now.' : 'Start the song now.'}</div>`; }, 2500);
+    }, 1000);
+  }
+  function stop() {
+    if (state === 'idle' || state === 'review') return;
+    if (RP.playing) withTrack = true;
+    clearInterval(iv); clearInterval(cdTimer); el('recCd').hidden = true; state = 'review';
+    dur = Math.round((performance.now() - t0) / 1000);
+    RP.pause(); try { recorder.stop(); } catch {}
+  }
+  function review() {
+    const type = (recorder.mimeType || mime || 'video/webm').split(';')[0];
+    blob = new Blob(chunks, { type });
+    el('recDot').hidden = true; el('recLive').hidden = true;
+    const pv = el('recPlay'); pv.hidden = false; pv.src = URL.createObjectURL(blob);
+    const mb = blob.size / 1048576, tooBig = mb > 49;
+    el('recMsg').innerHTML = tooBig ? `<div class="err">This take is ${mb.toFixed(0)} MB — the limit is 50 MB. Record a shorter take.</div>` : `${fmtClock(dur).replace(/^0:/, '')} · ${mb.toFixed(1)} MB${tr && !withTrack ? ' · song wasn’t detected playing' : ''}`;
+    el('recBtns').innerHTML = `<button class="btn big" id="recRe" style="flex:1">Retake</button><button class="btn primary big" id="recUp" style="flex:1" ${tooBig ? 'disabled' : ''}>Submit</button>`;
+    el('recRe').onclick = () => { pv.removeAttribute('src'); pv.hidden = true; el('recLive').hidden = false; state = 'idle'; el('recMsg').textContent = '';
+      el('recBtns').innerHTML = '<button class="btn primary big" id="recGo" style="flex:1">Start recording</button>'; el('recGo').onclick = start; };
+    el('recUp').onclick = upload;
+  }
+  async function upload() {
+    el('recUp').disabled = true; el('recRe').disabled = true;
+    el('recMsg').innerHTML = '<span class="mono" style="color:var(--amber)">Uploading… keep this open</span>';
+    const ext = blob.type.includes('mp4') ? 'mp4' : 'webm';
+    const path = `${S.me.id}/${asg.id}/${Date.now()}.${ext}`;
+    const { error } = await sb.storage.from('submissions').upload(path, blob, { contentType: blob.type });
+    if (error) { el('recMsg').innerHTML = `<div class="err">Upload failed: ${esc(error.message)}</div>`; el('recUp').disabled = false; el('recRe').disabled = false; return; }
+    try {
+      await q(sb.from('submissions').insert({ assignment_id: asg.id, student_id: S.me.id, storage_path: path, mime: blob.type, duration_s: dur, size_bytes: blob.size, with_track: withTrack }));
+    } catch (e) { el('recMsg').innerHTML = `<div class="err">${esc(errMsg(e))}</div>`; return; }
+    m.close(); toast('Video submitted'); await studentRefresh();
+  }
+  el('recGo').onclick = start;
+}
+
 /* ================= TEACHER ================= */
 async function teacherLoad() {
   const since = addDays(startOfDay(new Date()), -60).toISOString();
-  const [profiles, sess, logins, notes] = await Promise.all([
+  const [profiles, sess, logins, notes, toReview] = await Promise.all([
     q(sb.from('profiles').select('*').order('created_at')),
     q(sb.from('sessions').select('*').gte('started_at', since).order('started_at', { ascending: false }).limit(5000)),
     q(sb.from('logins').select('*').gte('at', since).order('at', { ascending: false }).limit(5000)),
     q(sb.from('notes').select('student_id,author_id,created_at').order('created_at', { ascending: false }).limit(1000)),
+    q(sb.from('assignments').select('id,student_id').eq('status', 'done')),
   ]);
+  S.toReview = toReview;
   S.students = profiles.filter(p => p.role === 'student');
   S.allSess = sess; S.allLogins = logins; S.allNotes = notes;
   if (!S.students.some(s => s.id === S.sel)) S.sel = S.students[0] ? S.students[0].id : null;
@@ -741,9 +921,10 @@ async function teacherRefresh(full) {
   $('#stuList').innerHTML = S.students.length ? S.students.map(p => {
     const ss = S.allSess.filter(s => s.student_id === p.id), st = computeStats(ss, [], p);
     const live = ss.some(s => !s.ended_at && Date.now() - new Date(s.last_beat) < 45000);
+    const rv = (S.toReview || []).filter(x => x.student_id === p.id).length;
     const unread = (S.allNotes || []).filter(n => n.student_id === p.id && n.author_id === p.id && new Date(n.created_at) > lsGet('ag_tread_' + p.id, 0)).length;
     return `<button class="stu ${p.id === S.sel ? 'on' : ''}" data-stu="${p.id}"><span class="nm">${esc(p.display_name)}
-      ${live ? '<span class="chip violet"><span class="dot live"></span>practicing</span>' : unread ? `<span class="chip amber">${unread} new</span>` : ''}</span>
+      <span class="row" style="gap:4px">${live ? '<span class="chip violet"><span class="dot live"></span>practicing</span>' : ''}${rv ? `<span class="chip mint">${rv} to review</span>` : ''}${unread ? `<span class="chip amber">${unread} msg</span>` : ''}</span></span>
       <div class="xprow" style="font-size:12px;margin:0"><span>Today ${fmtMin(st.today.credited)} / ${fmtMin(st.goal)}</span><span>${st.streak}-day streak</span></div>
       <div class="meter"><span style="width:${Math.min(100, pct(st.today.credited, st.goal))}%"></span></div>
       <span class="note" style="font-size:12px">Last seen ${esc(ago(p.last_seen))}</span></button>`;
@@ -803,12 +984,14 @@ function teacherTab() {
       <label class="f">Title<input name="title" required placeholder="e.g. A minor pentatonic, box 1 & 2"></label>
       <label class="f">Details<textarea name="details" placeholder="What to practice, tempo targets, what you want to hear next lesson"></textarea></label>
       <div class="grid g2" style="gap:10px"><label class="f">Due<input name="due" type="date"></label><label class="f">Target minutes<input name="target" type="number" min="0" step="5" value="60"></label></div>
-      <div class="grid g2" style="gap:10px"><label class="f">Track<select name="track">${opts(d.tracks)}</select></label><label class="f">Material<select name="mat">${opts(d.mats)}</select></label></div>
+      <div class="grid g2" style="gap:10px"><label class="f">Song / track<select name="track">${opts(d.tracks)}</select></label><label class="f">Material<select name="mat">${opts(d.mats)}</select></label></div>
+      <label class="check"><input type="checkbox" name="rec" checked> Requires a video submission</label>
+      <div class="note">With a song picked, the recording gets a 5-second count-in and the song plays while they record. Without one it's a plain recording. Hand-in unlocks once the practice time and video are both done.</div>
       <button class="btn primary" type="submit">Assign to ${esc(p.display_name)}</button></form>
       <div class="panel"><div class="eyebrow">Homework <b>${d.asg.length}</b></div>${hwList(d, true)}</div></div>`;
     $('#hwF').onsubmit = async e => { e.preventDefault(); const f = e.target;
       try { await q(sb.from('assignments').insert({ student_id: p.id, title: f.title.value.trim(), details: f.details.value.trim() || null, due_date: f.due.value || null,
-        target_minutes: +f.target.value || 0, track_id: f.track.value || null, material_id: f.mat.value || null })); toast('Assigned'); teacherRefresh(); } catch (err) { toast(errMsg(err)); } };
+        target_minutes: +f.target.value || 0, track_id: f.track.value || null, material_id: f.mat.value || null, requires_recording: f.rec.checked })); toast('Assigned'); teacherRefresh(); } catch (err) { toast(errMsg(err)); } };
   }
   if (S.ttab === 'tracks') {
     body.innerHTML = `<div class="grid g2" style="align-items:start"><form class="panel stackv" id="trF"><div class="eyebrow">Add backing track</div>
@@ -894,8 +1077,11 @@ async function teacherClicks(e) {
       if (m.storage_path) await sb.storage.from('materials').remove([m.storage_path]); await q(sb.from('materials').delete().eq('id', id)); teacherRefresh(); }
     if (a === 'deltrack') { if (!(await confirmBox('Remove this track?', 'Remove'))) return; await q(sb.from('tracks').update({ archived: true }).eq('id', id)); teacherRefresh(); }
     if (a === 'delasg') { if (!(await confirmBox('Delete this assignment?'))) return; await q(sb.from('assignments').delete().eq('id', id)); teacherRefresh(); }
+    if (a === 'watch') watchSub(d.subs.find(x => x.id === id));
+    if (a === 'delsub') delSub(d.subs.find(x => x.id === id), () => teacherRefresh());
+    if (a === 'redo') { await q(sb.from('assignments').update({ teacher_feedback: $('#fb-' + id).value.trim() || null, status: 'assigned', completed_at: null }).eq('id', id)); toast('Sent back for a redo'); teacherRefresh(); }
     if (a === 'reopen') { await q(sb.from('assignments').update({ status: 'assigned', completed_at: null }).eq('id', id)); teacherRefresh(); }
-    if (a === 'review') { await q(sb.from('assignments').update({ teacher_feedback: $('#fb-' + id).value.trim() || null, status: 'reviewed' }).eq('id', id)); toast('Feedback saved'); teacherRefresh(); }
+    if (a === 'review') { await q(sb.from('assignments').update({ teacher_feedback: $('#fb-' + id).value.trim() || null, status: 'reviewed' }).eq('id', id)); toast('Approved'); teacherRefresh(); }
     if (a === 'claim') { await q(sb.from('rewards').update({ claimed_at: new Date().toISOString() }).eq('id', id)); teacherRefresh(); }
     if (a === 'delrew') { if (!(await confirmBox('Delete this reward?'))) return; await q(sb.from('rewards').delete().eq('id', id)); teacherRefresh(); }
     if (a === 'sendmsg') sendMsg(S.selP.id, $('#msgBody'), () => teacherRefresh());

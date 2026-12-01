@@ -227,3 +227,16 @@ td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; white-space:
 
 /* embedded in apollodevelopment.io via Framer */
 .embed .app { padding-top: 12px; }
+
+/* recorder */
+.recgrid { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr); gap: 16px; }
+@media (max-width: 800px) { .recgrid { grid-template-columns: minmax(0, 1fr); } }
+.recview { position: relative; aspect-ratio: 16/9; background: #000; border-radius: 8px; overflow: hidden; }
+.recview video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; }
+#recLive { transform: scaleX(-1); }
+.recview .cd { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-family: 'Sora', sans-serif; font-weight: 800;
+  font-size: clamp(64px, 14vw, 140px); color: #fff; background: rgba(0,0,0,.35); text-shadow: 0 4px 30px rgba(0,0,0,.6); }
+.recview .recdot { position: absolute; top: 10px; left: 10px; background: rgba(0,0,0,.6); color: #ff6a5c; font-family: 'IBM Plex Mono', monospace; font-size: 12px; font-weight: 600;
+  padding: 5px 9px; border-radius: 4px; display: flex; gap: 6px; align-items: center; }
+.recview .recdot span:last-child { color: #fff; }
+.btn:disabled[title] { cursor: not-allowed; }
