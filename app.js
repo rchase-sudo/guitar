@@ -4,6 +4,10 @@
 const SB_URL = 'https://uribrxfyriycdzglzqyy.supabase.co';
 const SB_KEY = 'sb_publishable_T4_gebK9GRKPRc5QZTGXvQ_sfQ5pacL';
 const DOMAIN = 'apolloguitar.app';
+const PUBLIC_URL = 'https://apollodevelopment.io/guitar';
+{ const qp = new URLSearchParams(location.search), th = qp.get('theme');
+  if (th === 'dark' || th === 'light') document.documentElement.dataset.theme = th;
+  if (qp.get('embed') === '1') document.documentElement.classList.add('embed'); }
 const sb = window.supabase.createClient(SB_URL, SB_KEY, { auth: { persistSession: true, autoRefreshToken: true } });
 
 /* ---------------- utils ---------------- */
@@ -857,7 +861,7 @@ function teacherTab() {
       <div class="grid g2" style="gap:10px"><label class="f">Daily goal (minutes)<input name="daily" type="number" min="5" value="${p.daily_goal_min}"></label>
         <label class="f">Weekly goal (minutes)<input name="weekly" type="number" min="5" value="${p.weekly_goal_min}"></label></div>
       <button class="btn primary" type="submit">Save</button></form>
-      <div class="panel stackv"><div class="eyebrow">Login</div><div class="note">Username: <b class="mono">${esc(p.username)}</b><br>App link: <span class="mono">${esc(location.origin + location.pathname)}</span></div>
+      <div class="panel stackv"><div class="eyebrow">Login</div><div class="note">Username: <b class="mono">${esc(p.username)}</b><br>App link: <span class="mono">${esc(PUBLIC_URL)}</span></div>
         <form id="pinF" class="row"><input name="pin" placeholder="New PIN (4+ characters)" minlength="4" required style="flex:1 1 180px"><button class="btn" type="submit">Reset PIN</button></form>
         <div class="eyebrow" style="margin-top:14px">Danger zone</div><button class="btn danger" data-act="delstu" data-id="${p.id}">Delete student and all their data</button></div></div>`;
     $('#setF').onsubmit = async e => { e.preventDefault(); const f = e.target;
@@ -911,7 +915,7 @@ function addStudentModal() {
       const u = f.u.value.trim().toLowerCase();
       const id = await q(sb.rpc('create_account', { p_username: u, p_pin: f.pin.value, p_display: f.name.value, p_role: 'student' }));
       await q(sb.from('profiles').update({ daily_goal_min: +f.goal.value, weekly_goal_min: +f.goal.value * 7 }).eq('id', id));
-      const link = location.origin + location.pathname, txt = `Your guitar practice app: ${link}\nUsername: ${u}\nPIN: ${f.pin.value}`;
+      const link = PUBLIC_URL, txt = `Your guitar practice app: ${link}\nUsername: ${u}\nPIN: ${f.pin.value}`;
       $('.modal', m.el).innerHTML = `<h2>${esc(f.name.value)} is set up</h2><p class="note">Send these to your student:</p>
         <pre class="panel mono" style="white-space:pre-wrap;font-size:13px">${esc(txt)}</pre>
         <div class="row" style="justify-content:flex-end"><button class="btn" id="cp">Copy</button><button class="btn primary" data-close>Done</button></div>`;
