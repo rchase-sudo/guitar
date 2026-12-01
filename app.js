@@ -392,7 +392,7 @@ async function loadStudentData(id) {
     q(sb.from('assignments').select('*').eq('student_id', id).order('created_at', { ascending: false })),
     q(sb.from('sessions').select('*').eq('student_id', id).order('started_at', { ascending: false }).limit(3000)),
     q(sb.from('notes').select('*').eq('student_id', id).order('created_at').limit(500)),
-    q(sb.from('rewards').select('*').or(shared).order('created_at')),
+    q(sb.from('rewards').select('*').or(shared).order('sort_order').order('created_at')),
     q(sb.from('logins').select('*').eq('user_id', id).order('at', { ascending: false }).limit(1000)),
     q(sb.from('submissions').select('*').eq('student_id', id).order('created_at', { ascending: false })),
   ]);
@@ -524,8 +524,7 @@ function renderStudentShell() {
 function studentTodayBox() {
   const st = S.st, goal = st.goal, done = st.today.credited, r = Math.min(1, done / goal), C = 2 * Math.PI * 88;
   const wGoal = (S.profile.weekly_goal_min || S.profile.daily_goal_min * 7) * 60;
-  const nextR = S.d.rewards.filter(x => !x.claimed_at).map(x => ({ x, p: rewardProgress(x, st) })).filter(o => o.p.cur < o.x.target)
-    .sort((a, b) => b.p.cur / b.x.target - a.p.cur / a.x.target)[0];
+  const nextR = S.d.rewards.filter(x => !x.claimed_at).map(x => ({ x, p: rewardProgress(x, st) })).find(o => o.p.cur < o.x.target);
   $('#todayBox').innerHTML = `<div class="ring"><svg viewBox="0 0 200 200"><defs><linearGradient id="rg" x1="0" x2="1"><stop offset="0" stop-color="var(--mint)"/><stop offset="1" stop-color="var(--violet)"/></linearGradient></defs>
       <circle cx="100" cy="100" r="88" fill="none" stroke="var(--surface-2)" stroke-width="14"/>
       <circle cx="100" cy="100" r="88" fill="none" stroke="url(#rg)" stroke-width="14" stroke-linecap="round" stroke-dasharray="${C}" stroke-dashoffset="${C * (1 - r)}" style="transition:stroke-dashoffset .6s"/></svg>
@@ -729,9 +728,9 @@ function hwList(d, teacher) {
           <button class="btn sm primary" data-act="markdone" data-id="${a.id}" ${k.ready ? '' : 'disabled title="Finish the practice time and video first"'}>Hand in</button>` : ''}</div>
     </div>`; }).join('')}</div>`;
 }
-function rewardRow(r, st, teacher) {
+function rewardRow(r, st, teacher, i = 0, n = 1) {
   const p = rewardProgress(r, st), done = p.cur >= r.target;
-  return `<div class="item"><div style="flex:1 1 260px"><div class="row"><span class="t">${esc(r.title)}</span>${r.claimed_at ? '<span class="chip violet">given</span>' : done ? '<span class="chip mint">unlocked</span>' : ''}${!r.student_id && teacher ? '<span class="chip">all students</span>' : ''}</div>
+  return `<div class="item" ${teacher ? `draggable="true" data-rid="${r.id}"` : ''}>${teacher ? `<div class="reorder"><button class="btn sm" data-act="rwup" data-id="${r.id}" ${i === 0 ? 'disabled' : ''} aria-label="Move up">↑</button><span class="mono faint">${i + 1}</span><button class="btn sm" data-act="rwdown" data-id="${r.id}" ${i === n - 1 ? 'disabled' : ''} aria-label="Move down">↓</button></div>` : ''}<div style="flex:1 1 260px"><div class="row"><span class="t">${esc(r.title)}</span>${r.claimed_at ? '<span class="chip violet">given</span>' : done ? '<span class="chip mint">unlocked</span>' : ''}${!r.student_id && teacher ? '<span class="chip">all students</span>' : ''}</div>
     <div class="xprow" style="font-size:12px;margin-top:6px"><span>${esc(REWARD_KINDS[r.kind])}</span><span>${Math.floor(p.cur)} / ${r.target}</span></div>
     <div class="meter amber"><span style="width:${Math.min(100, pct(p.cur, r.target))}%"></span></div>
     ${!teacher && done && !r.claimed_at ? '<div class="m" style="margin-top:6px">Unlocked — tell your teacher at your next lesson.</div>' : ''}</div>
@@ -1032,10 +1031,11 @@ function teacherTab() {
       <div class="grid g2" style="gap:10px"><label class="f">Unlocks at<select name="kind">${Object.entries(REWARD_KINDS).map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}</select></label>
         <label class="f">Target<input name="target" type="number" min="1" required value="840"></label></div>
       <label class="check"><input type="checkbox" name="all"> All students</label><button class="btn primary" type="submit">Add reward</button></form>
-      <div class="panel"><div class="eyebrow">Rewards for ${esc(p.display_name)}</div>${d.rewards.length ? `<div class="list">${d.rewards.map(r => rewardRow(r, st, true)).join('')}</div>` : '<div class="empty-state">No rewards yet.</div>'}</div></div>`;
+      <div class="panel"><div class="eyebrow">Rewards for ${esc(p.display_name)} <span class="faint" style="text-transform:none;letter-spacing:0">drag or use arrows · top unfinished one shows as "Next reward"</span></div>${d.rewards.length ? `<div class="list" id="rwList">${d.rewards.map((r, i, a) => rewardRow(r, st, true, i, a.length)).join('')}</div>` : '<div class="empty-state">No rewards yet.</div>'}</div></div>`;
+    bindRewardDrag();
     $('#rwF').kind.onchange = e => { $('#rwF').target.value = { weekly_min: 840, playalong_week: 120, streak: 7, total_hours: 25 }[e.target.value]; };
     $('#rwF').onsubmit = async e => { e.preventDefault(); const f = e.target;
-      try { await q(sb.from('rewards').insert({ student_id: f.all.checked ? null : p.id, title: f.title.value.trim(), kind: f.kind.value, target: +f.target.value })); toast('Reward added'); teacherRefresh(); } catch (err) { toast(errMsg(err)); } };
+      try { await q(sb.from('rewards').insert({ student_id: f.all.checked ? null : p.id, title: f.title.value.trim(), kind: f.kind.value, target: +f.target.value, sort_order: Math.max(0, ...d.rewards.map(r => r.sort_order || 0)) + 1 })); toast('Reward added'); teacherRefresh(); } catch (err) { toast(errMsg(err)); } };
   }
   if (S.ttab === 'messages') { body.innerHTML = msgPanel(d.notes, S.me.id); lsSet('ag_tread_' + p.id, Date.now()); scrollThread(); }
   if (S.ttab === 'settings') {
@@ -1068,6 +1068,22 @@ async function upload(files) {
   }
   prog.textContent = ''; toast('Upload complete'); teacherRefresh();
 }
+async function saveRewardOrder(ids) {
+  const byId = Object.fromEntries(S.d.rewards.map(r => [r.id, r]));
+  const changed = ids.map((id, i) => ({ id, i: i + 1 })).filter(x => byId[x.id].sort_order !== x.i);
+  S.d.rewards = ids.map((id, i) => ({ ...byId[id], sort_order: i + 1 }));
+  teacherTab();
+  try { await Promise.all(changed.map(x => q(sb.from('rewards').update({ sort_order: x.i }).eq('id', x.id)))); }
+  catch (e) { toast(errMsg(e)); teacherRefresh(); }
+}
+function bindRewardDrag() {
+  const list = $('#rwList'); if (!list) return; let dragId = null;
+  list.addEventListener('dragstart', e => { const it = e.target.closest('[data-rid]'); if (!it) return; dragId = it.dataset.rid; it.style.opacity = '.4'; e.dataTransfer.effectAllowed = 'move'; });
+  list.addEventListener('dragend', e => { const it = e.target.closest('[data-rid]'); if (it) it.style.opacity = ''; });
+  list.addEventListener('dragover', e => { e.preventDefault(); const it = e.target.closest('[data-rid]'); $$('[data-rid]', list).forEach(x => x.style.borderTopColor = ''); if (it && it.dataset.rid !== dragId) it.style.borderTopColor = 'var(--mint)'; });
+  list.addEventListener('drop', e => { e.preventDefault(); const it = e.target.closest('[data-rid]'); if (!it || !dragId || it.dataset.rid === dragId) return;
+    const ids = S.d.rewards.map(r => r.id).filter(x => x !== dragId); ids.splice(ids.indexOf(it.dataset.rid), 0, dragId); dragId = null; saveRewardOrder(ids); });
+}
 async function teacherClicks(e) {
   const b = e.target.closest('[data-act]'); if (!b) return;
   const id = b.dataset.id, a = b.dataset.act, d = S.d;
@@ -1083,6 +1099,8 @@ async function teacherClicks(e) {
     if (a === 'reopen') { await q(sb.from('assignments').update({ status: 'assigned', completed_at: null }).eq('id', id)); teacherRefresh(); }
     if (a === 'review') { await q(sb.from('assignments').update({ teacher_feedback: $('#fb-' + id).value.trim() || null, status: 'reviewed' }).eq('id', id)); toast('Approved'); teacherRefresh(); }
     if (a === 'claim') { await q(sb.from('rewards').update({ claimed_at: new Date().toISOString() }).eq('id', id)); teacherRefresh(); }
+    if (a === 'rwup' || a === 'rwdown') { const ids = d.rewards.map(r => r.id), i = ids.indexOf(id), j = i + (a === 'rwup' ? -1 : 1);
+      if (j < 0 || j >= ids.length) return; [ids[i], ids[j]] = [ids[j], ids[i]]; await saveRewardOrder(ids); }
     if (a === 'delrew') { if (!(await confirmBox('Delete this reward?'))) return; await q(sb.from('rewards').delete().eq('id', id)); teacherRefresh(); }
     if (a === 'sendmsg') sendMsg(S.selP.id, $('#msgBody'), () => teacherRefresh());
     if (a === 'delstu') { if (!(await confirmBox(`Delete ${S.selP.display_name}? This removes their login, sessions and homework.`))) return;
