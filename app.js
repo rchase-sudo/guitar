@@ -75,7 +75,7 @@ function levelFor(xp) {
   return { n, name, cur, next, pct: (xp - cur) / (next - cur) };
 }
 function sessionXP(s) { return s.mic_ok ? (s.active_s + s.playalong_s) / 60 : s.total_s / 60 * 0.25; }
-function computeStats(sessions, assignments, profile) {
+function computeStats(sessions, assignments, profile, views = []) {
   const goal = (profile?.daily_goal_min || 120) * 60;
   const days = new Map(), tot = emptyAgg();
   let xp = 0, maxSessionActive = 0, verified = 0, early = false, night = false, maxDayPA = 0;
@@ -96,7 +96,8 @@ function computeStats(sessions, assignments, profile) {
   let goalDays = 0;
   for (const d of days.values()) { if (d.credited >= goal) { xp += 30; goalDays++; } maxDayPA = Math.max(maxDayPA, d.playalong); }
   const hwDone = assignments.filter(a => a.status !== 'assigned').length;
-  xp = Math.floor(xp + hwDone * 20);
+  const vodDays = new Set(views.filter(v => v.watched_s >= 60).map(v => v.day));
+  xp = Math.floor(xp + hwDone * 20 + vodDays.size * 5);
   const isDay = k => (days.get(k)?.credited || 0) >= PRACTICE_DAY_MIN * 60;
   let streak = 0, d = startOfDay(new Date());
   if (!isDay(dayKey(d))) d = addDays(d, -1);
@@ -114,7 +115,7 @@ function computeStats(sessions, assignments, profile) {
   const allKeys = [...days.keys()].sort();
   if (allKeys.length) for (let w = weekStart(keyDate(allKeys[0])); w <= ws; w = addDays(w, 7)) if (range(w, 7).hit === 7) { perfectWeek = true; break; }
   return {
-    days, tot, xp, streak, best, goal, goalDays, hwDone, verified, maxSessionActive, maxDayPA, early, night, perfectWeek, range,
+    days, tot, xp, streak, best, vodDays, goal, goalDays, hwDone, verified, maxSessionActive, maxDayPA, early, night, perfectWeek, range,
     today: days.get(dayKey(new Date())) || emptyAgg(), week: range(ws, 7), last7: range(addDays(startOfDay(new Date()), -6), 7),
     level: levelFor(xp)
   };
@@ -386,7 +387,7 @@ async function signedUrls(mats) {
 }
 async function loadStudentData(id) {
   const shared = `student_id.is.null,student_id.eq.${id}`;
-  const [tracks, mats, asg, sess, notes, rewards, logins, subs] = await Promise.all([
+  const [tracks, mats, asg, sess, notes, rewards, logins, subs, views] = await Promise.all([
     q(sb.from('tracks').select('*').eq('archived', false).or(shared).order('created_at', { ascending: false })),
     q(sb.from('materials').select('*').or(shared).order('created_at', { ascending: false })),
     q(sb.from('assignments').select('*').eq('student_id', id).order('created_at', { ascending: false })),
@@ -395,9 +396,10 @@ async function loadStudentData(id) {
     q(sb.from('rewards').select('*').or(shared).order('sort_order').order('created_at')),
     q(sb.from('logins').select('*').eq('user_id', id).order('at', { ascending: false }).limit(1000)),
     q(sb.from('submissions').select('*').eq('student_id', id).order('created_at', { ascending: false })),
+    q(sb.from('video_views').select('*').eq('student_id', id).order('day', { ascending: false }).limit(400)),
   ]);
   await signedUrls(mats);
-  return { tracks, mats, asg, sess, notes, rewards, logins, subs };
+  return { tracks, mats, asg, sess, notes, rewards, logins, subs, views };
 }
 
 /* ---------------- material viewer ---------------- */
@@ -462,12 +464,107 @@ async function signOut() {
   Mic.stop(); Player.destroy(); await sb.auth.signOut(); sessionStorage.removeItem('ag_logged'); location.reload();
 }
 
+
+/* ---------------- video of the day ---------------- */
+const ytThumb = id => `https://i.ytimg.com/vi/${encodeURIComponent(id)}/hqdefault.jpg`;
+const VOD = { video: null, day: null, player: makePlayer('vod'), watched: 0, saved: 0, iv: 0, open: false };
+async function vodRender() {
+  const box = $('#vodBox'); if (!box) return;
+  const day = dayKey(new Date());
+  if (VOD.day !== day || !VOD.video) {
+    try { const r = await q(sb.rpc('video_of_the_day', { p_day: day })); VOD.video = (r || [])[0] || null; } catch { VOD.video = null; }
+    VOD.day = day; VOD.open = false; VOD.player.destroy();
+    const v = VOD.video && S.d.views.find(x => x.video_id === VOD.video.id && x.day === day);
+    VOD.watched = VOD.saved = v ? v.watched_s : 0;
+  }
+  const v = VOD.video;
+  if (!v) { box.innerHTML = ''; return; }
+  if (VOD.open) return vodStat();
+  box.innerHTML = `<div class="panel vod"><button class="vodthumb" id="vodPlay" aria-label="Play video of the day">
+      <img src="${esc(ytThumb(v.yt_id))}" alt=""><span class="vodplay"></span></button>
+    <div class="stackv" style="gap:6px"><div class="eyebrow" style="margin:0">Video of the day <b id="vodStat"></b></div>
+      <h3 style="font-size:18px;line-height:1.25">${esc(v.title || 'Today’s video')}</h3>
+      ${v.channel ? `<div class="note">${esc(v.channel)}</div>` : ''}
+      <div class="note">Watch at least a minute today for +5 XP.</div>
+      <div><button class="btn primary" id="vodPlay2">Watch now</button></div></div></div>`;
+  $('#vodPlay').onclick = $('#vodPlay2').onclick = vodOpen;
+  vodStat();
+}
+function vodStat() { const e = $('#vodStat'); if (e) e.textContent = VOD.watched >= 60 ? '✓ watched · +5 XP' : VOD.watched ? fmtMin(VOD.watched) + ' watched' : ''; }
+async function vodOpen() {
+  const v = VOD.video, box = $('#vodBox'); VOD.open = true;
+  if (Sess.running && Player.playing) Player.pause();
+  box.innerHTML = `<div class="panel stackv"><div class="eyebrow">Video of the day <b id="vodStat"></b></div>
+    <div class="row between"><div><h3 style="font-size:18px">${esc(v.title || 'Today’s video')}</h3>${v.channel ? `<div class="note">${esc(v.channel)}</div>` : ''}</div>
+      <button class="btn sm" id="vodClose">Close</button></div><div class="player" id="vodPlayer"></div></div>`;
+  $('#vodClose').onclick = () => { vodSave(); VOD.player.destroy(); VOD.open = false; vodRender(); };
+  await VOD.player.load({ id: v.id, url: v.url }, $('#vodPlayer'));
+  VOD.player.onChange = () => { if (!VOD.player.playing) vodSave(); };
+  VOD.player.playFromStart();
+  clearInterval(VOD.iv);
+  VOD.iv = setInterval(() => {
+    if (!VOD.open) return clearInterval(VOD.iv);
+    if (VOD.player.playing) { VOD.watched++; vodStat(); if (VOD.watched - VOD.saved >= 10 || VOD.watched === 60) vodSave(); }
+  }, 1000);
+  vodStat();
+}
+async function vodSave() {
+  const v = VOD.video; if (!v || VOD.watched === VOD.saved) return;
+  const w = VOD.watched; VOD.saved = w;
+  const { error } = await sb.from('video_views').upsert({ student_id: S.me.id, video_id: v.id, day: VOD.day, watched_s: w, updated_at: new Date().toISOString() });
+  if (error) console.warn(error);
+  if (w >= 60 && !S.st.vodDays.has(VOD.day)) { S.d.views = [{ video_id: v.id, day: VOD.day, watched_s: w }, ...S.d.views.filter(x => !(x.video_id === v.id && x.day === VOD.day))];
+    S.st = computeStats(S.d.sess, S.d.asg, S.profile, S.d.views); studentChrome(); studentTodayBox(); toast('+5 XP — video of the day'); }
+}
+window.addEventListener('pagehide', () => { if (VOD.open) vodSave(); });
+
+/* ---------------- video library (teacher) ---------------- */
+async function ytMeta(url) {
+  try { const r = await fetch('https://noembed.com/embed?url=' + encodeURIComponent(url)); const j = await r.json(); return { title: j.title || null, channel: j.author_name || null }; }
+  catch { return { title: null, channel: null }; }
+}
+async function libraryModal() {
+  const m = modal(`<div class="row between" style="margin-bottom:12px"><h2 style="margin:0">Video of the day</h2><button class="btn sm" data-close>Close</button></div>
+    <p class="note" style="margin-top:0">One video a day for all students. Never-shown videos go first (oldest upload first), then whichever was shown longest ago.</p>
+    <div class="grid g2" style="align-items:start"><form id="libF" class="stackv"><label class="f">YouTube links — one per line<textarea name="urls" style="min-height:130px" placeholder="https://www.youtube.com/watch?v=…&#10;https://youtu.be/…"></textarea></label>
+      <button class="btn primary" type="submit">Add to library</button><div id="libMsg" class="note"></div></form>
+      <div id="libList" class="stackv"></div></div>`, { wide: true });
+  const today = dayKey(new Date());
+  async function draw() {
+    const [vids, picks] = await Promise.all([q(sb.from('daily_videos').select('*')), q(sb.from('daily_picks').select('*').eq('day', today))]);
+    const todayId = picks[0] && picks[0].video_id;
+    const queue = vids.filter(v => v.id !== todayId).sort((a, b) => (a.last_shown_on ? 1 : 0) - (b.last_shown_on ? 1 : 0)
+      || String(a.last_shown_on || '').localeCompare(String(b.last_shown_on || '')) || a.created_at.localeCompare(b.created_at));
+    const cur = vids.find(v => v.id === todayId);
+    const row = (v, label) => `<div class="item" style="flex-wrap:nowrap;gap:10px"><img src="${esc(ytThumb(v.yt_id))}" alt="" style="width:88px;aspect-ratio:16/9;object-fit:cover;border-radius:4px;flex-shrink:0">
+      <div style="flex:1"><div class="t" style="font-size:13.5px;line-height:1.3">${esc(v.title || v.url)}</div><div class="m">${label} · ${v.last_shown_on ? 'last shown ' + esc(fmtDate(keyDate(v.last_shown_on))) : 'never shown'}${v.channel ? ' · ' + esc(v.channel) : ''}</div></div>
+      <button class="btn sm danger" data-del="${v.id}" aria-label="Remove">✕</button></div>`;
+    $('#libList', m.el).innerHTML = `<div class="eyebrow" style="margin:0">Library <b>${vids.length}</b>${cur ? '<button class="btn sm" id="libSkip">Skip today’s</button>' : ''}</div>
+      ${cur ? row(cur, '<b style="color:var(--mint)">Today</b>') : ''}
+      ${queue.length ? `<div class="list" style="max-height:52vh;overflow:auto">${queue.map((v, i) => row(v, i === 0 ? '<b>Up next</b>' : `#${i + 1} in queue`)).join('')}</div>` : (cur ? '' : '<div class="empty-state">No videos yet.</div>')}`;
+    $$('[data-del]', m.el).forEach(b => b.onclick = async () => { if (!(await confirmBox('Remove this video from the library?', 'Remove'))) return;
+      await q(sb.from('daily_videos').delete().eq('id', b.dataset.del)); draw(); });
+    const sk = $('#libSkip', m.el); if (sk) sk.onclick = async () => { await q(sb.from('daily_picks').delete().eq('day', today)); await q(sb.rpc('video_of_the_day', { p_day: today })); toast('Skipped — next video is up'); draw(); };
+  }
+  $('#libF', m.el).onsubmit = async e => {
+    e.preventDefault(); const lines = e.target.urls.value.split(/\s+/).map(x => x.trim()).filter(Boolean);
+    const ok = lines.map(u => ({ u, p: parseTrack(u) })).filter(x => x.p.kind === 'youtube'), bad = lines.length - ok.length;
+    if (!ok.length) { $('#libMsg', m.el).innerHTML = '<div class="err">No YouTube links found.</div>'; return; }
+    $('#libMsg', m.el).textContent = `Adding ${ok.length}…`;
+    const metas = await Promise.all(ok.map(x => ytMeta(x.u)));
+    try { await q(sb.from('daily_videos').insert(ok.map((x, i) => ({ url: x.u, yt_id: x.p.id, title: metas[i].title, channel: metas[i].channel })))); }
+    catch (err) { $('#libMsg', m.el).innerHTML = `<div class="err">${esc(errMsg(err))}</div>`; return; }
+    e.target.reset(); $('#libMsg', m.el).textContent = `Added ${ok.length}${bad ? ` · skipped ${bad} non-YouTube line${bad > 1 ? 's' : ''}` : ''}`; draw();
+  };
+  draw();
+}
+
 /* ================= STUDENT ================= */
 const unreadFor = (notes, me, key) => { const t = lsGet(key, 0); return notes.filter(n => n.author_id !== me && new Date(n.created_at) > t).length; };
 async function studentRefresh() {
   S.d = await loadStudentData(S.me.id);
-  S.st = computeStats(S.d.sess, S.d.asg, S.profile);
-  studentChrome(); studentTodayBox(); studentSelects(); studentTabs();
+  S.st = computeStats(S.d.sess, S.d.asg, S.profile, S.d.views);
+  studentChrome(); studentTodayBox(); studentSelects(); studentTabs(); vodRender();
 }
 function studentChrome() {
   const st = S.st;
@@ -484,6 +581,7 @@ function renderStudentShell() {
   <section id="t-practice" class="stackv" style="gap:16px">
     <div class="panel today" id="todayBox"></div>
     <div id="shoutBox"></div>
+    <div id="vodBox"></div>
     <div class="session">
       <div class="panel stackv">
         <div class="eyebrow">Practice session <span id="sState" class="state faint">ready</span></div>
@@ -663,6 +761,7 @@ async function studentClicks(e) {
   if (a === 'sendmsg') sendMsg(S.me.id, $('#msgBody'), studentRefresh);
 }
 function studentTabs() {
+  if (!['practice', 'homework', 'tracks', 'materials', 'progress', 'messages'].includes(S.tab)) S.tab = 'practice';
   for (const k of ['practice', 'homework', 'tracks', 'materials', 'progress', 'messages']) $('#t-' + k).hidden = S.tab !== k;
   const st = S.st, d = S.d;
   if (S.tab === 'homework') $('#t-homework').innerHTML = `<div class="panel">${hwList(d, false)}</div>`;
@@ -906,8 +1005,8 @@ async function teacherLoad() {
 }
 function renderTeacherShell() {
   $('#tagline').textContent = 'Teacher console';
-  topActions(`<span class="chip">${esc(S.profile.display_name)}</span><button class="btn sm" id="refresh">Refresh</button><button class="btn sm" id="acct">Account</button><button class="btn sm ghost" id="signOut">Sign out</button>`);
-  $('#signOut').onclick = signOut; $('#acct').onclick = accountModal; $('#refresh').onclick = () => teacherRefresh(true);
+  topActions(`<span class="chip">${esc(S.profile.display_name)}</span><button class="btn sm" id="refresh">Refresh</button><button class="btn sm" id="vodLib">Video of the day</button><button class="btn sm" id="acct">Account</button><button class="btn sm ghost" id="signOut">Sign out</button>`);
+  $('#signOut').onclick = signOut; $('#acct').onclick = accountModal; $('#vodLib').onclick = libraryModal; $('#refresh').onclick = () => teacherRefresh(true);
   root().innerHTML = `<div class="teach"><aside class="panel stackv"><div class="eyebrow">Students <b id="stuCount"></b></div><div class="list" id="stuList"></div>
       <button class="btn primary" id="addStu">Add student</button></aside><section id="tMain" class="stackv" style="gap:16px"></section></div>`;
   $('#addStu').onclick = addStudentModal;
@@ -931,7 +1030,7 @@ async function teacherRefresh(full) {
   const main = $('#tMain');
   if (!S.sel) { main.innerHTML = `<div class="panel"><div class="empty-state"><h2 style="margin-bottom:8px">Add your first student</h2>Create their login, then add tracks, materials and homework.<br><br><button class="btn primary" onclick="document.getElementById('addStu').click()">Add student</button></div></div>`; return; }
   const p = S.students.find(s => s.id === S.sel);
-  S.d = await loadStudentData(p.id); S.st = computeStats(S.d.sess, S.d.asg, p); S.selP = p;
+  S.d = await loadStudentData(p.id); S.st = computeStats(S.d.sess, S.d.asg, p, S.d.views); S.selP = p;
   const tabs = [['overview', 'Overview'], ['homework', 'Homework'], ['tracks', 'Tracks'], ['materials', 'Materials'], ['rewards', 'Rewards'], ['messages', 'Messages'], ['settings', 'Settings']];
   const live = S.d.sess.find(s => !s.ended_at && Date.now() - new Date(s.last_beat) < 45000);
   main.innerHTML = `<div class="row between"><div><h2>${esc(p.display_name)}</h2><div class="note">@${esc(p.username)} · last seen ${esc(ago(p.last_seen))} · Level ${S.st.level.n} ${esc(S.st.level.name)} · ${S.st.xp} XP</div></div>
@@ -962,6 +1061,7 @@ function teacherTab() {
         <div class="kpi"><div class="v">${pct(l7.active, l7.total)}%</div><div class="l">Focus (7d)</div><div class="s">playing ÷ session time</div></div>
         <div class="kpi"><div class="v">${fmtMin(l7.listen)}</div><div class="l">Track listening (7d)</div><div class="s">${fmtMin(l7.idle)} idle</div></div>
         <div class="kpi amber"><div class="v">${st.streak}</div><div class="l">Day streak</div><div class="s">best ${st.best}</div></div>
+        <div class="kpi"><div class="v">${[...Array(7)].filter((_, i) => st.vodDays.has(dayKey(addDays(new Date(), -i)))).length}/7</div><div class="l">Video of the day</div><div class="s">days watched (7d)</div></div>
         <div class="kpi"><div class="v">${loginsWeek}</div><div class="l">Logins (7d)</div><div class="s">last ${esc(lastLogin ? ago(lastLogin.at) : 'never')}</div></div>
       </div>
       <div class="panel"><div class="eyebrow">Daily practice <span class="row" style="gap:4px" id="rng">${[14, 30, 60].map(n => `<button class="btn sm ${n === (S.rng || 14) ? 'primary' : ''}" data-rng="${n}">${n}d</button>`).join('')}</span></div>${chartHTML('tChart', 260)}</div>
